@@ -1,0 +1,652 @@
+'use client'
+
+import { useState, useCallback } from 'react'
+import { Sparkles, CheckCircle2, ChevronDown, RotateCcw, X } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import DetailPanel from '@/components/layout/DetailPanel'
+import { BriefingCard } from '@/components/dashboard/BriefingCard'
+import { ActionCard } from '@/components/dashboard/ActionCard'
+import { ActionExecutionDialog } from '@/components/dashboard/ActionExecutionDialog'
+import { ExecuteDayDialog } from '@/components/dashboard/ExecuteDayDialog'
+import { useAppData } from '@/components/data/AppDataProvider'
+import { useVoice } from '@/hooks/useVoice'
+import { getBriefingScript, getActionScript, getConfirmationScript } from '@/lib/voice-scripts'
+import type { RecommendedAction } from '@/types/action'
+
+const COMPLETED_ACTIONS_KEY = 'lofty:completedActions'
+const HIDDEN_ACTIONS_KEY = 'lofty:hiddenActions'
+
+function readStoredActionSet(key: string) {
+  if (typeof window === 'undefined') return new Set<string>()
+  try {
+    const current = JSON.parse(window.localStorage.getItem(key) ?? '[]') as unknown
+    return new Set(Array.isArray(current) ? current.filter((id): id is string => typeof id === 'string') : [])
+  } catch {
+    return new Set<string>()
+  }
+}
+
+function writeStoredActionSet(key: string, ids: Set<string>) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(Array.from(ids).slice(-50)))
+  } catch {
+    // Local storage is best-effort view state for the prototype.
+  }
+}
+
+function rememberStoredAction(key: string, actionId: string) {
+  try {
+    const current = readStoredActionSet(key)
+    current.add(actionId)
+    writeStoredActionSet(key, current)
+  } catch {
+    // Local storage is best-effort context for the assistant.
+  }
+}
+
+function forgetStoredAction(key: string, actionId: string) {
+  try {
+    const current = readStoredActionSet(key)
+    current.delete(actionId)
+    writeStoredActionSet(key, current)
+  } catch {
+    // Local storage is best-effort context for the assistant.
+  }
+}
+
+function notifyActionCompleted(actionId: string) {
+  window.dispatchEvent(new CustomEvent('lofty:action-completed', {
+    detail: { actionId },
+  }))
+}
+
+function notifyActionHidden(actionId: string) {
+  window.dispatchEvent(new CustomEvent('lofty:action-hidden', {
+    detail: { actionId },
+  }))
+}
+
+function notifyActionRestored(actionId: string) {
+  window.dispatchEvent(new CustomEvent('lofty:action-restored', {
+    detail: { actionId },
+  }))
+}
+
+function notifyAppDataRefresh() {
+  window.dispatchEvent(new Event('lofty:app-data-refresh'))
+}
+
+async function persistCompletedAction(actionId: string) {
+  try {
+    const response = await fetch(`/api/actions/${encodeURIComponent(actionId)}/complete`, {
+      method: 'POST',
+    })
+    if (response.ok) notifyAppDataRefresh()
+  } catch (error) {
+    console.error('[Briefing] Could not persist completed action:', error)
+  }
+}
+
+async function persistRestoredAction(actionId: string) {
+  try {
+    const response = await fetch(`/api/actions/${encodeURIComponent(actionId)}/undo`, {
+      method: 'POST',
+    })
+    if (response.ok) notifyAppDataRefresh()
+  } catch (error) {
+    console.error('[Briefing] Could not restore completed action:', error)
+  }
+}
+
+// ── Page ─────────────────────────────────────────────────────────────────────
+
+export default function BriefingPage() {
+  const { data } = useAppData()
+  const mockLeads = data.leads
+  const mockProperties = data.properties
+  const mockTransactions = data.transactions
+  const liveActions = data.actions
+  const [selectedAction, setSelectedAction] = useState<RecommendedAction | null>(null)
+  const [executionAction, setExecutionAction] = useState<RecommendedAction | null>(null)
+  const [executeDayOpen, setExecuteDayOpen] = useState(false)
+  const [executeDayActions, setExecuteDayActions] = useState<RecommendedAction[]>([])
+  const [doneIds, setDoneIds] = useState<Set<string>>(() => readStoredActionSet(COMPLETED_ACTIONS_KEY))
+  const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => readStoredActionSet(HIDDEN_ACTIONS_KEY))
+  const [restoredIds, setRestoredIds] = useState<Set<string>>(new Set())
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [executedOpen, setExecutedOpen] = useState(true)
+  const { state: voiceState, activeId: voiceActiveId, speak } = useVoice()
+
+  const markDone = useCallback((action: RecommendedAction, speakConfirmation = true) => {
+    setDoneIds(prev => {
+      const next = new Set(prev)
+      next.add(action.id)
+      writeStoredActionSet(COMPLETED_ACTIONS_KEY, next)
+      return next
+    })
+    setCheckedIds(prev => {
+      const next = new Set(prev)
+      next.delete(action.id)
+      return next
+    })
+    setRestoredIds(prev => {
+      const next = new Set(prev)
+      next.delete(action.id)
+      return next
+    })
+    rememberStoredAction(COMPLETED_ACTIONS_KEY, action.id)
+    notifyActionCompleted(action.id)
+    void persistCompletedAction(action.id)
+    if (selectedAction?.id === action.id) setSelectedAction(null)
+    if (speakConfirmation) speak(getConfirmationScript(action), `confirm-${action.id}`)
+  }, [selectedAction, speak])
+
+  const removeAction = useCallback((action: RecommendedAction) => {
+    setHiddenIds(prev => {
+      const next = new Set(prev)
+      next.add(action.id)
+      writeStoredActionSet(HIDDEN_ACTIONS_KEY, next)
+      return next
+    })
+    setCheckedIds(prev => {
+      const next = new Set(prev)
+      next.delete(action.id)
+      return next
+    })
+    rememberStoredAction(HIDDEN_ACTIONS_KEY, action.id)
+    notifyActionHidden(action.id)
+    if (selectedAction?.id === action.id) setSelectedAction(null)
+  }, [selectedAction])
+
+  const restoreAction = useCallback((action: RecommendedAction) => {
+    setDoneIds(prev => {
+      const next = new Set(prev)
+      next.delete(action.id)
+      writeStoredActionSet(COMPLETED_ACTIONS_KEY, next)
+      return next
+    })
+    setHiddenIds(prev => {
+      const next = new Set(prev)
+      next.delete(action.id)
+      writeStoredActionSet(HIDDEN_ACTIONS_KEY, next)
+      return next
+    })
+    setRestoredIds(prev => {
+      const next = new Set(prev)
+      next.add(action.id)
+      return next
+    })
+    setCheckedIds(prev => {
+      const next = new Set(prev)
+      next.delete(action.id)
+      return next
+    })
+    forgetStoredAction(COMPLETED_ACTIONS_KEY, action.id)
+    forgetStoredAction(HIDDEN_ACTIONS_KEY, action.id)
+    notifyActionRestored(action.id)
+    void persistRestoredAction(action.id)
+    if (selectedAction?.id === action.id) setSelectedAction(null)
+  }, [selectedAction])
+
+  const completeExecution = useCallback(
+    (action: RecommendedAction) => {
+      markDone(action)
+    },
+    [markDone],
+  )
+
+  const visibleActions = liveActions.filter(a => (a.status !== 'done' || restoredIds.has(a.id)) && !doneIds.has(a.id) && !hiddenIds.has(a.id))
+  const executedActions = liveActions.filter(a => (a.status === 'done' && !restoredIds.has(a.id)) || doneIds.has(a.id) || hiddenIds.has(a.id))
+  const checkedActions = visibleActions.filter(action => checkedIds.has(action.id))
+  const dayExecutionActions = checkedActions.length > 0 ? checkedActions : visibleActions
+  const allVisibleSelected = visibleActions.length > 0 && checkedActions.length === visibleActions.length
+  const completedCount = liveActions.filter(a => (a.status === 'done' && !restoredIds.has(a.id)) || doneIds.has(a.id)).length
+
+  const lead = selectedAction?.leadId
+    ? mockLeads.find(l => l.id === selectedAction.leadId) ?? null
+    : null
+  const property = selectedAction?.propertyId
+    ? mockProperties.find(p => p.id === selectedAction.propertyId) ?? null
+    : null
+  const transaction = selectedAction?.transactionId
+    ? mockTransactions.find(t => t.id === selectedAction.transactionId) ?? null
+    : null
+  const executionLead = executionAction?.leadId
+    ? mockLeads.find(l => l.id === executionAction.leadId) ?? null
+    : null
+  const executionProperty = executionAction?.propertyId
+    ? mockProperties.find(p => p.id === executionAction.propertyId) ?? null
+    : null
+  const executionTransaction = executionAction?.transactionId
+    ? mockTransactions.find(t => t.id === executionAction.transactionId) ?? null
+    : null
+
+  const handleWhyThis = useCallback((action: RecommendedAction) => {
+    setSelectedAction(prev => (prev?.id === action.id ? null : action))
+  }, [])
+
+  const toggleActionChecked = useCallback((action: RecommendedAction) => {
+    setCheckedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(action.id)) next.delete(action.id)
+      else next.add(action.id)
+      return next
+    })
+  }, [])
+
+  function toggleSelectAllVisible() {
+    setCheckedIds(prev => {
+      if (allVisibleSelected) return new Set()
+      return new Set([...prev, ...visibleActions.map(action => action.id)])
+    })
+  }
+
+  function markSelectedDone() {
+    checkedActions.forEach(action => markDone(action, false))
+    if (checkedActions.length > 0) {
+      speak(`${checkedActions.length} action${checkedActions.length === 1 ? '' : 's'} marked done.`, 'confirm-bulk-actions')
+    }
+  }
+
+  function removeSelected() {
+    checkedActions.forEach(removeAction)
+  }
+
+  function openExecuteDay() {
+    setExecuteDayActions(dayExecutionActions)
+    setExecuteDayOpen(true)
+  }
+
+  const handleHearBriefing = useCallback(() => {
+    speak(getBriefingScript('James Carter', liveActions), 'briefing')
+  }, [liveActions, speak])
+
+  const handleHearAction = useCallback(
+    (action: RecommendedAction) => {
+      const actionLead     = action.leadId     ? mockLeads.find(l => l.id === action.leadId)          : null
+      const actionProperty = action.propertyId ? mockProperties.find(p => p.id === action.propertyId) : null
+      speak(getActionScript(action, actionLead, actionProperty), `action-${action.id}`)
+    },
+    [mockLeads, mockProperties, speak],
+  )
+
+  return (
+    <div className="flex flex-1 min-h-0">
+      <main className="flex-1 overflow-y-auto px-6 py-5">
+
+        {/* Hero ─────────────────────────────────────────────────────────── */}
+        <BriefingCard
+          agentName="James Carter"
+          actions={liveActions}
+          isSpeaking={voiceActiveId === 'briefing' && voiceState === 'playing'}
+          isLoading={voiceActiveId === 'briefing' && voiceState === 'loading'}
+          onHearBriefing={handleHearBriefing}
+        />
+
+        {/* Progress bar */}
+        {completedCount > 0 && (
+          <div className="mb-4 flex items-center gap-3">
+            <div className="flex-1 h-1.5 bg-gray-100 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-emerald-500 rounded-full transition-all duration-500"
+                style={{ width: `${(completedCount / liveActions.length) * 100}%` }}
+              />
+            </div>
+            <span className="text-xs text-gray-500 shrink-0">
+              {completedCount} of {liveActions.length} done
+            </span>
+          </div>
+        )}
+
+        {/* Action Cards ─────────────────────────────────────────────────── */}
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-sm font-semibold text-gray-900">
+            Recommended Actions
+            <span className="ml-2 text-xs font-normal text-gray-400">ranked by AI priority score</span>
+          </h2>
+          <div className="flex items-center gap-2">
+            {visibleActions.length > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-xs h-7 text-gray-500"
+                onClick={toggleSelectAllVisible}
+              >
+                {allVisibleSelected ? 'Clear selection' : 'Select all'}
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              className="text-xs h-7 gap-1"
+              disabled={visibleActions.length === 0}
+              onClick={openExecuteDay}
+            >
+              <Sparkles className="w-3 h-3" /> Execute My Day
+            </Button>
+          </div>
+        </div>
+
+        {checkedActions.length > 0 && (
+          <div className="mb-3 flex items-center justify-between rounded-xl border border-[#1a6bcc]/15 bg-blue-50 px-3 py-2">
+            <p className="text-xs font-medium text-[#1a6bcc]">
+              {checkedActions.length} selected
+            </p>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                className="h-7 gap-1 bg-emerald-600 text-xs text-white hover:bg-emerald-700"
+                onClick={markSelectedDone}
+              >
+                <CheckCircle2 className="h-3 w-3" />
+                Mark done
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1 text-xs text-gray-600"
+                onClick={removeSelected}
+              >
+                <X className="h-3 w-3" />
+                Remove from view
+              </Button>
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-3">
+          {visibleActions.map((action, idx) => {
+            const actionLead = action.leadId
+              ? mockLeads.find(l => l.id === action.leadId) ?? null
+              : null
+            const actionProperty = action.propertyId
+              ? mockProperties.find(p => p.id === action.propertyId) ?? null
+              : null
+
+            return (
+              <ActionCard
+                key={action.id}
+                action={action}
+                rank={idx + 1}
+                lead={actionLead}
+                property={actionProperty}
+                isSelected={selectedAction?.id === action.id}
+                isChecked={checkedIds.has(action.id)}
+                isDone={doneIds.has(action.id)}
+                isSpeaking={voiceActiveId === `action-${action.id}` && voiceState === 'playing'}
+                isVoiceLoading={voiceActiveId === `action-${action.id}` && voiceState === 'loading'}
+                onToggleSelect={toggleActionChecked}
+                onWhyThis={handleWhyThis}
+                onExecute={setExecutionAction}
+                onSnooze={() => removeAction(action)}
+                onMarkDone={markDone}
+                onRemove={removeAction}
+                onHearAction={handleHearAction}
+              />
+            )
+          })}
+
+          {visibleActions.length === 0 && liveActions.length > 0 && (
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <CheckCircle2 className="w-10 h-10 text-emerald-500 mb-3" />
+              <p className="text-sm font-semibold text-gray-700">You&apos;re all caught up!</p>
+              <p className="text-xs text-gray-400 mt-1">All recommended actions are done or removed from today&apos;s view.</p>
+            </div>
+          )}
+        </div>
+
+        {executedActions.length > 0 && (
+          <section className="mt-5 rounded-xl border border-gray-100 bg-white shadow-sm">
+            <button
+              type="button"
+              onClick={() => setExecutedOpen((open) => !open)}
+              className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                  <p className="text-sm font-semibold text-gray-900">Executed Tasks</p>
+                  <Badge className="border-0 bg-emerald-100 text-emerald-700">
+                    {executedActions.length}
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs text-gray-400">
+                  Undo any task to bring the card back for another demo run.
+                </p>
+              </div>
+              <ChevronDown
+                className={[
+                  'h-4 w-4 shrink-0 text-gray-400 transition-transform',
+                  executedOpen ? 'rotate-180' : '',
+                ].join(' ')}
+              />
+            </button>
+
+            {executedOpen && (
+              <div className="border-t border-gray-100 px-4 py-3">
+                <div className="space-y-2">
+                  {executedActions.map((action) => {
+                    const actionLead = action.leadId
+                      ? mockLeads.find(l => l.id === action.leadId) ?? null
+                      : null
+                    const isRemoved = hiddenIds.has(action.id) && !doneIds.has(action.id) && action.status !== 'done'
+
+                    return (
+                      <div
+                        key={action.id}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="truncate text-sm font-semibold text-gray-800">{action.title}</p>
+                            <Badge className={[
+                              'border-0',
+                              isRemoved ? 'bg-gray-200 text-gray-600' : 'bg-emerald-100 text-emerald-700',
+                            ].join(' ')}
+                            >
+                              {isRemoved ? 'Removed' : 'Done'}
+                            </Badge>
+                            {actionLead && (
+                              <span className="text-xs text-gray-400">· {actionLead.email}</span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 line-clamp-1 text-xs text-gray-500">{action.summary}</p>
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 shrink-0 gap-1 text-xs"
+                          onClick={() => restoreAction(action)}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Undo
+                        </Button>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+      </main>
+
+
+      {executionAction && (
+        <ActionExecutionDialog
+          key={executionAction.id}
+          open
+          action={executionAction}
+          lead={executionLead}
+          property={executionProperty}
+          transaction={executionTransaction}
+          onClose={() => setExecutionAction(null)}
+          onConfirm={completeExecution}
+        />
+      )}
+
+      {executeDayOpen && (
+        <ExecuteDayDialog
+          open
+          actions={executeDayActions}
+          leads={mockLeads}
+          properties={mockProperties}
+          transactions={mockTransactions}
+          onClose={() => setExecuteDayOpen(false)}
+          onActionDone={(action) => markDone(action, false)}
+        />
+      )}
+
+      {/* Reasoning Panel ───────────────────────────────────────────────── */}
+      <DetailPanel
+        open={!!selectedAction}
+        onClose={() => setSelectedAction(null)}
+        title="Why this action?"
+      >
+        {selectedAction && (
+          <div className="space-y-4">
+            {/* Priority score + confidence */}
+            <div className="p-3 bg-gray-50 rounded-xl">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-semibold text-gray-700">Priority Score</span>
+                <span className="text-sm font-bold text-[#1a6bcc]">
+                  {Math.round(selectedAction.priorityScore)}/100
+                </span>
+              </div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-gray-500">AI Confidence</span>
+                <span className="text-xs font-bold text-[#1a6bcc]">
+                  {Math.round(selectedAction.confidence)}%
+                </span>
+              </div>
+              <div className="h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#1a6bcc] rounded-full transition-all"
+                  style={{ width: `${Math.round(selectedAction.confidence)}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Lead context */}
+            {lead && (
+              <div className="p-3 bg-gray-50 rounded-xl">
+                <p className="text-xs font-semibold text-gray-700 mb-2">Lead Context</p>
+                <div className="space-y-1">
+                  <Row label="Name" value={lead.name} />
+                  <Row label="Score" value={String(lead.score)} highlight />
+                  <Row label="Budget" value={`$${(lead.budget / 1000).toFixed(0)}K`} />
+                  <Row
+                    label="Last Contact"
+                    value={`${lead.lastContactDaysAgo}d ago`}
+                    highlight={lead.lastContactDaysAgo >= 5}
+                  />
+                </div>
+                {lead.recentBehavior.length > 0 && (
+                  <div className="mt-2 pt-2 border-t border-gray-100">
+                    <p className="text-[10px] text-gray-400 font-medium mb-1.5">Recent behavior</p>
+                    {lead.recentBehavior.map((b, i) => (
+                      <p key={i} className="text-xs text-gray-600 flex items-start gap-1.5 mb-1">
+                        <span className="text-[#1a6bcc] mt-0.5">·</span>{b}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Property match */}
+            {property && (
+              <div className="p-3 bg-blue-50 rounded-xl">
+                <p className="text-xs font-semibold text-blue-800 mb-2">Matched Property</p>
+                <p className="text-xs font-medium text-blue-900">
+                  {property.address}, {property.city}
+                </p>
+                <p className="text-xs text-blue-600">
+                  {property.beds}bd · {property.baths}ba · ${(property.price / 1000).toFixed(0)}K
+                </p>
+                {property.status === 'back_on_market' && (
+                  <Badge className="mt-1.5 bg-blue-200 text-blue-800 text-[10px]">
+                    Back on Market
+                  </Badge>
+                )}
+              </div>
+            )}
+
+            {/* Transaction alert */}
+            {transaction && (
+              <div className="p-3 bg-orange-50 rounded-xl">
+                <p className="text-xs font-semibold text-orange-800 mb-1">Transaction Alert</p>
+                <p className="text-xs text-orange-700">{transaction.nextDeadlineLabel}</p>
+                <p className="text-xs font-bold text-red-600 mt-1">
+                  {transaction.daysUntilDeadline <= 1
+                    ? '⚠ Tomorrow'
+                    : `${transaction.daysUntilDeadline} days left`}
+                </p>
+              </div>
+            )}
+
+            {/* AI reasons */}
+            <div>
+              <p className="text-xs font-semibold text-gray-700 mb-2">Why now</p>
+              <div className="space-y-2">
+                {selectedAction.reasons.map((r, i) => (
+                  <div key={i} className="flex items-start gap-2">
+                    <div className="w-4 h-4 rounded-full bg-[#1a6bcc]/10 flex items-center justify-center shrink-0 mt-0.5">
+                      <span className="text-[9px] font-bold text-[#1a6bcc]">{i + 1}</span>
+                    </div>
+                    <p className="text-xs text-gray-600 leading-relaxed">{r}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* If ignored */}
+            {selectedAction.consequenceIfIgnored && (
+              <div className="p-3 bg-red-50 rounded-xl border border-red-100">
+                <p className="text-xs font-semibold text-red-700 mb-1">If ignored</p>
+                <p className="text-xs text-red-600">{selectedAction.consequenceIfIgnored}</p>
+              </div>
+            )}
+
+            {/* Draft message */}
+            {selectedAction.draftMessage && (
+              <div className="p-3 bg-gray-50 rounded-xl border border-gray-100">
+                <p className="text-xs font-semibold text-gray-700 mb-1.5">AI Draft Message</p>
+                <p className="text-xs text-gray-600 italic leading-relaxed">
+                  &ldquo;{selectedAction.draftMessage}&rdquo;
+                </p>
+                <Button
+                  size="sm"
+                  className="mt-2 h-6 text-[11px] bg-[#1a6bcc] hover:bg-[#1558a8] text-white border-0"
+                  onClick={() => console.log('[Draft] Use draft:', selectedAction.draftMessage)}
+                >
+                  Use This Draft
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+      </DetailPanel>
+    </div>
+  )
+}
+
+function Row({
+  label,
+  value,
+  highlight,
+}: {
+  label: string
+  value: string
+  highlight?: boolean
+}) {
+  return (
+    <div className="flex items-center justify-between">
+      <span className="text-[10px] text-gray-400">{label}</span>
+      <span className={`text-xs font-medium ${highlight ? 'text-rose-600' : 'text-gray-700'}`}>
+        {value}
+      </span>
+    </div>
+  )
+}
