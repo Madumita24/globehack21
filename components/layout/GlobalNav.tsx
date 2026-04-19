@@ -36,10 +36,16 @@ export default function GlobalNav() {
       {/* Logo ────────────────────────────────────────── */}
       <Link
         href="/dashboard"
-        className="flex items-center gap-2 px-4 border-r border-gray-200 dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors shrink-0"
+        className="flex w-[120px] items-center px-4 border-r border-gray-200 dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors shrink-0"
       >
-        <Image src="/robo.png" alt="Lofty" width={24} height={24} className="rounded" />
-        <span className="font-bold text-[#1a6bcc] text-base tracking-tight">Lofty</span>
+        <Image
+          src="/lofty-logo.svg"
+          alt="Lofty"
+          width={88}
+          height={28}
+          priority
+          className="h-7 w-auto"
+        />
       </Link>
 
       {/* Nav links ──────────────────────────────────── */}
